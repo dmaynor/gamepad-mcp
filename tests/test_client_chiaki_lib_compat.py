@@ -6,6 +6,13 @@ preset names), and its sticks are ±32767 where the 0.3.3 bundled
 lib's were ±1023. PsClient must resolve whichever is installed —
 reading ``chiaki_py.lib`` on 0.3.4 was the AttributeError that
 broke connect() on 2026-12-02.
+
+Later the same day the layout heuristic broke the other way: a
+fresh bundled-lib install turned out to carry ±32767 sticks too
+(its generated stub documents [-32768, 32767]), so scale-by-layout
+left both sticks at ~3% deflection and the right stick never
+cleared the game's camera deadzone. _axis_scale now probes the
+installed binding's own docstring first.
 """
 
 import sys
@@ -48,6 +55,34 @@ def test_axis_scale_follows_library(fake_pair):
     assert client._axis_scale(chiaki_py) == 32767  # chiaki_lib range
     chiaki_py.lib = types.SimpleNamespace()
     assert client._axis_scale(chiaki_py) == 1023  # 0.3.3 bundled range
+
+
+class _Session32767:
+    def set_left(self, x, y):
+        """Set the left stick's x and y values [-32768, 32767], 0 is centered."""
+
+
+class _Session1023:
+    def set_left(self, x, y):
+        """Set the left stick's x and y values [-1023, 1023], 0 is centered."""
+
+
+def test_axis_scale_probes_binding_docstring(fake_pair):
+    """Regression (2026-12-02): a bundled-lib install whose bindings
+    document ±32767 must get 32767, not the layout heuristic's 1023 —
+    at 1023 the right stick sat at ~3% and the camera never moved."""
+    from gamepad_mcp.client.ps import PsClient
+
+    chiaki_py, chiaki_lib = fake_pair
+    client = PsClient()
+    chiaki_py.lib = types.SimpleNamespace(ChiakiPySession=_Session32767)
+    assert client._axis_scale(chiaki_py) == 32767
+    chiaki_py.lib = types.SimpleNamespace(ChiakiPySession=_Session1023)
+    assert client._axis_scale(chiaki_py) == 1023
+    # The probe applies to the chiaki_lib layout too.
+    del chiaki_py.lib
+    chiaki_lib.ChiakiPySession = _Session1023
+    assert client._axis_scale(chiaki_py) == 1023
 
 
 def test_apply_state_honours_axis_scale():

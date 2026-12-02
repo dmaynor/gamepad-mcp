@@ -5,7 +5,8 @@ our own code on the mini. M2 adds the rest of the contract:
 
 - ``send_state`` drives libchiaki's controller-state path natively
   (PRD §4.3): per-button press/release calls, stick axes scaled to
-  the library's ±1023, triggers to 0..255, then
+  the installed build's own range (probed at connect — ±1023 on the
+  0.3.3-era bundled lib, ±32767 on current builds), triggers to 0..255, then
   ``send_feedback_state()`` flushes the accumulated state to the
   console. Every call returns an InputAck with send/ack timestamps
   and emits a MoveLogger record — on failure it emits a FAILED
@@ -55,7 +56,8 @@ from .state import ControllerState, FrameResult, InputAck, InputLogRecord
 
 DEFAULT_PLIST = Path.home() / "Library/Preferences/com.chiaki.Chiaki.plist"
 
-_AXIS_SCALE = 1023  # libchiaki stick range (chiaki-py controller reference)
+_AXIS_SCALE = 1023  # stick range of the 0.3.3-era bundled lib; PsClient
+# probes the installed build's bindings for its real range at connect.
 _TRIGGER_SCALE = 255
 
 # ControllerState button name -> (press method, release method) on the
@@ -93,8 +95,11 @@ def apply_state(cp, state: ControllerState, axis_scale: int = _AXIS_SCALE) -> No
 
     ``axis_scale`` is the library's stick range: ±1023 for the
     chiaki-py <= 0.3.3 bundled lib (verified live, M2 rehearsal),
-    ±32767 for chiaki-lib >= 0.1.2 (its set_left/set_right stubs
-    document [-32768, 32767]). PsClient picks per installed library.
+    ±32767 for chiaki-lib >= 0.1.2 and for current bundled builds
+    (their set_left/set_right stubs document [-32768, 32767]).
+    PsClient probes the installed build's own binding docstring at
+    connect; the package layout alone no longer distinguishes the
+    ranges (see _axis_scale).
     """
     for name, (press, release) in _BUTTON_METHODS.items():
         getattr(cp, press if name in state.buttons else release)()
@@ -180,8 +185,28 @@ class PsClient(RemotePlayClient):
         return chiaki_lib
 
     def _axis_scale(self, chiaki_py) -> int:
-        # chiaki_lib's sticks are ±32767; the 0.3.3 bundled lib's are
-        # ±1023 (see apply_state). Neutral is 0 at either scale.
+        # The stick range lives in the installed build's own binding
+        # docstring (litgen copies the C++ header comment): ±1023 on
+        # the 0.3.3-era bundled lib, ±32767 on chiaki_lib AND on
+        # current bundled builds. The package layout stopped being a
+        # reliable tell on 2026-12-02: a fresh bundled-lib install
+        # whose stub documents [-32768, 32767] got 1023 from the
+        # layout heuristic, so every stick sat at ~3% deflection —
+        # the left stick barely crept and the right stick never
+        # cleared Cyberpunk's camera deadzone. Probe the docstring;
+        # fall back to the layout heuristic when it says nothing
+        # (test fakes, hypothetical future builds). Neutral is 0 at
+        # either scale.
+        doc = ""
+        try:
+            session_cls = getattr(self._native(chiaki_py), "ChiakiPySession", None)
+            doc = getattr(getattr(session_cls, "set_left", None), "__doc__", "") or ""
+        except Exception:
+            doc = ""
+        if "32767" in doc:
+            return 32767
+        if "1023" in doc:
+            return _AXIS_SCALE
         return _AXIS_SCALE if getattr(chiaki_py, "lib", None) is not None else 32767
 
     def _plist(self) -> dict:
