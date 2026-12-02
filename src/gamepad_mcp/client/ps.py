@@ -231,6 +231,37 @@ class PsClient(RemotePlayClient):
         return value
 
     @staticmethod
+    def _regist_key_str(value):
+        """Normalize the stored ``rp_regist_key`` to its text form.
+
+        The regist key is a short ASCII string (8 chars on this
+        console's registration) — libchiaki's regist response yields
+        it as text, and session init hex-encodes that text into the
+        RP-Registkey header (chiaki-ng's accepted init, captured
+        2026-12-02, carries exactly hex of the 8-char text).
+        chiaki-ng's plist, however, stores a fixed 16-byte field:
+        the ASCII key followed by 8 non-ASCII bytes (measured
+        2026-12-02: byte classes dddddhddxxxxxxxx). Hex-encoding
+        the whole field — or passing it whole — sends a key the
+        console rejects (403, RP-Application-Reason 80108b26).
+
+        So: bytes contribute their leading printable-ASCII run;
+        strings pass through; anything else falls back to the
+        generic _key_str normalization.
+        """
+        if isinstance(value, (bytes, bytearray)):
+            head = bytearray()
+            for b in bytes(value):
+                if 0x20 <= b <= 0x7E:
+                    head.append(b)
+                else:
+                    break
+            if head:
+                return head.decode("ascii")
+            return PsClient._key_str(value)
+        return PsClient._key_str(value)
+
+    @staticmethod
     def _pin_str(value):
         if not value:
             return ""
@@ -252,7 +283,7 @@ class PsClient(RemotePlayClient):
             return chiaki_py.HostRegistration(
                 host=disc.host_addr,
                 target=get("target"),
-                regist_key=self._key_str(get("rp_regist_key")),
+                regist_key=self._regist_key_str(get("rp_regist_key")),
                 nickname=nickname,
                 morning=self._key_str(get("rp_key")),
                 initial_login_pin=self._pin_str(get("console_pin")),
@@ -282,7 +313,7 @@ class PsClient(RemotePlayClient):
         if self._is_ready(disc):
             return
         pl = self._plist()
-        regist_key = self._key_str(self._plist_get(pl, "rp_regist_key"))
+        regist_key = self._regist_key_str(self._plist_get(pl, "rp_regist_key"))
         if not regist_key:
             raise RegistrationError("no stored regist key to wake with")
         manager = self._native(chiaki_py).DiscoveryManager()

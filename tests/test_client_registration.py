@@ -99,3 +99,14 @@ def test_key_str_binary_bytes_hex_encode():
     from gamepad_mcp.client.ps import PsClient
     assert PsClient._key_str(bytes(range(16))) == bytes(range(16)).hex()
     assert PsClient._key_str(b"\xff\x00\xfe") == "ff00fe"
+
+
+def test_regist_key_str_takes_ascii_head_of_mixed_field():
+    from gamepad_mcp.client.ps import PsClient
+
+    # Measured plist shape 2026-12-02: 8 ASCII chars (classes
+    # dddddhdd) followed by 8 non-ASCII bytes in a 16-byte field.
+    raw = b"34469b34" + bytes([0x00, 0x9A, 0x04, 0xFF, 0x10, 0x80, 0x00, 0x7F])
+    assert PsClient._regist_key_str(raw) == "34469b34"
+    assert PsClient._regist_key_str(b"34469b34") == "34469b34"
+    assert PsClient._regist_key_str("34469b34") == "34469b34"
