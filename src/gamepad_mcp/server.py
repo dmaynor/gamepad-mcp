@@ -6,7 +6,12 @@ Transports:
                                (e.g. a Tailscale IP) and set --token.
 
 Config via flags or environment: GAMEPAD_PROFILE, GAMEPAD_BACKEND,
-GAMEPAD_TOKEN, GAMEPAD_MAX_HOLD_MS, GAMEPAD_PUBLIC.
+GAMEPAD_TOKEN, GAMEPAD_MAX_HOLD_MS, GAMEPAD_PUBLIC, GAMEPAD_VERBOSE.
+
+Verbose mode (--verbose / GAMEPAD_VERBOSE=1) logs every MCP request
+(the SDK's "Processing request of type ..." lines) and every tool call
+with its arguments, at INFO to the server's stderr — the running
+commentary for watching an agent drive the server live.
 
 With GAMEPAD_BACKEND=ps the server runs on the native PlayStation
 client (PsClient on libchiaki) instead of the keymap stack: input
@@ -30,6 +35,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import copy
+import functools
 import logging
 import os
 import re
@@ -96,6 +102,75 @@ def public_log_config() -> dict:
         handler.setdefault("filters", []).append("public_ip")
     return config
 
+
+logger = logging.getLogger(__name__)
+
+
+def _fmt_args(args: tuple, kwargs: dict) -> str:
+    parts = [repr(a) for a in args]
+    parts += [f"{k}={v!r}" for k, v in kwargs.items()]
+    text = ", ".join(parts)
+    return text if len(text) <= 300 else text[:297] + "..."
+
+
+def log_tool_calls(fn):
+    """Decorator: log every tool call with its arguments, then a compact
+    result line (ok / error when the result dict carries them; the full
+    result body at DEBUG). Errors are logged and re-raised unchanged.
+    The lines are INFO on this module's logger, so they appear whenever
+    the logging setup routes gamepad_mcp.* to a handler — verbose mode
+    does (see server_log_config / --verbose)."""
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        logger.info("tool call: %s(%s)", fn.__name__, _fmt_args(args, kwargs))
+        try:
+            result = fn(*args, **kwargs)
+        except Exception:
+            logger.exception("tool error: %s", fn.__name__)
+            raise
+        if isinstance(result, dict):
+            detail = ""
+            if "ok" in result:
+                detail = f" ok={result['ok']}"
+            if result.get("error"):
+                detail += f" error={result['error']!r}"
+            logger.info("tool result: %s%s", fn.__name__, detail)
+        else:
+            logger.info("tool result: %s", fn.__name__)
+        logger.debug("tool result body: %s -> %r", fn.__name__, result)
+        return result
+
+    return wrapper
+
+
+def server_log_config(public: bool, verbose: bool) -> dict | None:
+    """The uvicorn log config for this run, or None to leave uvicorn's
+    own default in place (neither mode asked for anything).
+
+    Public mode attaches the IP-mask filter (see public_log_config).
+    Verbose mode additionally routes the MCP SDK's loggers ("mcp" —
+    the 'Processing request of type ...' lines) and this package's
+    loggers ("gamepad_mcp" — the per-tool call lines) to the console
+    at INFO, and keeps dictConfig from disabling loggers created
+    before uvicorn applied the config."""
+    if not public and not verbose:
+        return None
+    if public:
+        config = public_log_config()
+    else:
+        from uvicorn.config import LOGGING_CONFIG
+
+        config = copy.deepcopy(LOGGING_CONFIG)
+    if verbose:
+        config["disable_existing_loggers"] = False
+        for name in ("mcp", "gamepad_mcp"):
+            config.setdefault("loggers", {})[name] = {
+                "handlers": ["default"],
+                "level": "INFO",
+                "propagate": False,
+            }
+    return config
+
 _backend = None
 _controller: Controller | None = None
 _native_tools = None
@@ -148,7 +223,14 @@ def get_native_tools():
 def build_server() -> FastMCP:
     mcp = FastMCP("gamepad-mcp")
 
-    @mcp.tool()
+    def tool():
+        """mcp.tool() with per-call logging (see log_tool_calls)."""
+        def register(fn):
+            return mcp.tool()(log_tool_calls(fn))
+
+        return register
+
+    @tool()
     def status() -> dict:
         """Backend, permission state, active keymap profile, held keys.
         On a native backend: the client session status instead."""
@@ -157,7 +239,7 @@ def build_server() -> FastMCP:
             return native.status()
         return get_controller().status()
 
-    @mcp.tool()
+    @tool()
     def press(button: str, hold_ms: int = 120) -> dict:
         """Press a DualSense button: cross, circle, square, triangle,
         dpad_up/down/left/right, l1, r1, l2, r2, l3, r3, options, share,
@@ -168,7 +250,7 @@ def build_server() -> FastMCP:
             return native.press(button, hold_ms)
         return get_controller().press_button(button, hold_ms)
 
-    @mcp.tool()
+    @tool()
     def hold_stick(stick: str, direction: str, hold_ms: int = 1000) -> dict:
         """Hold an analog stick direction. stick: 'left' or 'right'.
         direction: up, down, left, right, or a diagonal like 'up-left'.
@@ -179,7 +261,7 @@ def build_server() -> FastMCP:
             return native.hold_stick(stick, direction, hold_ms)
         return get_controller().hold_stick(stick, direction, hold_ms)
 
-    @mcp.tool()
+    @tool()
     def key_tap(key: str, hold_ms: int = 120) -> dict:
         """Tap a raw keyboard key by name (e.g. 'return', 'w', 'esc').
         No native meaning on a console backend: typed unsupported."""
@@ -188,7 +270,7 @@ def build_server() -> FastMCP:
             return native.unsupported("key_tap")
         return get_controller().press_key(key, hold_ms)
 
-    @mcp.tool()
+    @tool()
     def key_down(key: str) -> dict:
         """Hold a raw key down until key_up or the hard cap releases it.
         No native meaning on a console backend: typed unsupported."""
@@ -198,7 +280,7 @@ def build_server() -> FastMCP:
         get_controller().key_down(key)
         return {"key": key, "down": True}
 
-    @mcp.tool()
+    @tool()
     def key_up(key: str) -> dict:
         """Release a raw key held by key_down.
         No native meaning on a console backend: typed unsupported."""
@@ -208,7 +290,7 @@ def build_server() -> FastMCP:
         get_controller().key_up(key)
         return {"key": key, "down": False}
 
-    @mcp.tool()
+    @tool()
     def combo(keys: list, hold_ms: int = 120) -> dict:
         """Press several raw keys together (e.g. ['cmd', 'tab']).
         No native meaning on a console backend: typed unsupported."""
@@ -217,7 +299,7 @@ def build_server() -> FastMCP:
             return native.unsupported("combo")
         return get_controller().combo(keys, hold_ms)
 
-    @mcp.tool()
+    @tool()
     def release_all() -> dict:
         """Panic button: release every held key immediately.
         On a native backend: one neutral controller state, acked."""
@@ -226,7 +308,7 @@ def build_server() -> FastMCP:
             return native.release_all()
         return get_controller().release_all()
 
-    @mcp.tool()
+    @tool()
     def mouse_move(x: int, y: int) -> dict:
         """Move the mouse pointer to absolute screen coordinates.
         No native meaning on a console backend: typed unsupported."""
@@ -235,7 +317,7 @@ def build_server() -> FastMCP:
             return native.unsupported("mouse_move")
         return get_controller().mouse_move(x, y)
 
-    @mcp.tool()
+    @tool()
     def mouse_click(button: str = "left", hold_ms: int = 80) -> dict:
         """Click the mouse ('left' or 'right').
         No native meaning on a console backend: typed unsupported."""
@@ -244,7 +326,7 @@ def build_server() -> FastMCP:
             return native.unsupported("mouse_click")
         return get_controller().mouse_click(button, hold_ms)
 
-    @mcp.tool()
+    @tool()
     def profiles() -> dict:
         """List available keymap profiles.
         Keymap machinery: typed unsupported on a native backend."""
@@ -253,7 +335,7 @@ def build_server() -> FastMCP:
             return native.unsupported("profiles")
         return {"profiles": list_profiles()}
 
-    @mcp.tool()
+    @tool()
     def set_profile(name: str) -> dict:
         """Switch the active keymap profile.
         Keymap machinery: typed unsupported on a native backend."""
@@ -264,7 +346,7 @@ def build_server() -> FastMCP:
         controller.profile = load_profile(name)
         return {"profile": controller.profile.name}
 
-    @mcp.tool()
+    @tool()
     def frame() -> dict:
         """Grab the console's current frame (native backends only).
         The frame is saved to a file; the result carries its path,
@@ -276,7 +358,7 @@ def build_server() -> FastMCP:
 
         return unsupported_result("frame", get_backend().name)
 
-    @mcp.tool()
+    @tool()
     def client_status() -> dict:
         """Native client session status (native backends only):
         connected?, negotiated video profile, frame age/stale,
@@ -288,7 +370,7 @@ def build_server() -> FastMCP:
 
         return unsupported_result("client_status", get_backend().name)
 
-    @mcp.tool()
+    @tool()
     def wake() -> dict:
         """Wake the console from rest mode and connect (native
         backends only)."""
@@ -299,7 +381,7 @@ def build_server() -> FastMCP:
 
         return unsupported_result("wake", get_backend().name)
 
-    @mcp.tool()
+    @tool()
     def disconnect() -> dict:
         """End the console session cleanly, releasing all input
         first (native backends only)."""
@@ -333,6 +415,12 @@ def main() -> None:
                              "but the last become X's; ports stay readable) "
                              "so screenshots are safe to share; display-only, "
                              "the bind address is unchanged")
+    parser.add_argument("--verbose", action="store_true",
+                        default=os.environ.get("GAMEPAD_VERBOSE") == "1",
+                        help="log every MCP request (the SDK's "
+                             "'Processing request of type ...' lines) and "
+                             "every tool call with its arguments, at INFO "
+                             "to stderr")
     args = parser.parse_args()
 
     if args.profile:
@@ -342,6 +430,10 @@ def main() -> None:
 
     server = build_server()
     if not args.http:
+        if args.verbose:
+            logging.basicConfig(
+                level=logging.INFO,
+                format="%(levelname)s %(name)s: %(message)s")
         server.run(transport="stdio")
         return
 
@@ -370,9 +462,10 @@ def main() -> None:
         app.add_middleware(BearerAuth)
     import uvicorn
 
-    if args.public:
+    log_config = server_log_config(args.public, args.verbose)
+    if log_config is not None:
         uvicorn.run(app, host=args.host, port=args.port,
-                    log_config=public_log_config())
+                    log_config=log_config)
     else:
         uvicorn.run(app, host=args.host, port=args.port)
 

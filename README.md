@@ -55,6 +55,12 @@ gamepad-mcp --backend null
 # http://XXX.XXX.XXX.21:8765. Display-only; the bind is unchanged.
 # Also settable as GAMEPAD_PUBLIC=1.
 gamepad-mcp --http --host 100.x.y.z --port 8765 --token <secret> --public
+
+# verbose — log every MCP request ("Processing request of type ...")
+# and every tool call with its arguments to stderr, for watching an
+# agent drive the server live. Also settable as GAMEPAD_VERBOSE=1.
+
+gamepad-mcp --http --host 100.x.y.z --port 8765 --token <secret> --verbose
 ```
 
 An optional launchd agent lives in `launchd/com.gamepadmcp.server.plist`.
