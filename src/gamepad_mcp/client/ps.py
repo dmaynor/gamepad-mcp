@@ -82,7 +82,7 @@ _BUTTON_METHODS = {
 }
 
 
-def apply_state(cp, state: ControllerState) -> None:
+def apply_state(cp, state: ControllerState, axis_scale: int = _AXIS_SCALE) -> None:
     """Push one complete ControllerState into a ChiakiPySession.
 
     Pure function of (cp, state) so tests can drive it with a
@@ -90,16 +90,21 @@ def apply_state(cp, state: ControllerState) -> None:
     released to match the state exactly, sticks and triggers are set
     absolutely — then flushes with send_feedback_state(). Any library
     exception propagates to the caller.
+
+    ``axis_scale`` is the library's stick range: ±1023 for the
+    chiaki-py <= 0.3.3 bundled lib (verified live, M2 rehearsal),
+    ±32767 for chiaki-lib >= 0.1.2 (its set_left/set_right stubs
+    document [-32768, 32767]). PsClient picks per installed library.
     """
     for name, (press, release) in _BUTTON_METHODS.items():
         getattr(cp, press if name in state.buttons else release)()
     cp.set_left(
-        round(state.axes.get("left_x", 0.0) * _AXIS_SCALE),
-        round(state.axes.get("left_y", 0.0) * _AXIS_SCALE),
+        round(state.axes.get("left_x", 0.0) * axis_scale),
+        round(state.axes.get("left_y", 0.0) * axis_scale),
     )
     cp.set_right(
-        round(state.axes.get("right_x", 0.0) * _AXIS_SCALE),
-        round(state.axes.get("right_y", 0.0) * _AXIS_SCALE),
+        round(state.axes.get("right_x", 0.0) * axis_scale),
+        round(state.axes.get("right_y", 0.0) * axis_scale),
     )
     # Analog triggers win; a bare l2/r2 button means fully pressed.
     l2 = state.triggers.get("l2", 1.0 if "l2" in state.buttons else 0.0)
@@ -132,6 +137,7 @@ class PsClient(RemotePlayClient):
         self.plist_path = Path(plist_path)
         self.host_index = host_index
         self._session = None
+        self._active_axis_scale = _AXIS_SCALE
         # Frame pump state (see grab_frame): one thread per session
         # owns the frames() iterator and keeps the newest frame in
         # this slot; _frame_error records why the pump died, if it did.
@@ -151,6 +157,32 @@ class PsClient(RemotePlayClient):
                 "chiaki_py is not installed (TestPyPI: chiaki-py)"
             ) from exc
         return chiaki_py
+
+    @staticmethod
+    def _native(chiaki_py):
+        """The low-level bindings module for the installed chiaki-py.
+
+        chiaki-py <= 0.3.3 bundles them as ``chiaki_py.lib``; 0.3.4
+        split them into the separate ``chiaki_lib`` package (its
+        Settings / DiscoveryManager / preset enums keep the same
+        names and methods). Reading ``chiaki_py.lib`` on 0.3.4 is
+        the AttributeError that broke connect() on 2026-12-02.
+        """
+        lib = getattr(chiaki_py, "lib", None)
+        if lib is not None:
+            return lib
+        try:
+            import chiaki_lib
+        except ImportError as exc:
+            raise SessionDownError(
+                "chiaki_lib is not installed (chiaki-py 0.3.4 needs it)"
+            ) from exc
+        return chiaki_lib
+
+    def _axis_scale(self, chiaki_py) -> int:
+        # chiaki_lib's sticks are ±32767; the 0.3.3 bundled lib's are
+        # ±1023 (see apply_state). Neutral is 0 at either scale.
+        return _AXIS_SCALE if getattr(chiaki_py, "lib", None) is not None else 32767
 
     def _plist(self) -> dict:
         if not self.plist_path.exists():
@@ -239,7 +271,7 @@ class PsClient(RemotePlayClient):
         regist_key = self._key_str(self._plist_get(pl, "rp_regist_key"))
         if not regist_key:
             raise RegistrationError("no stored regist key to wake with")
-        manager = chiaki_py.lib.DiscoveryManager()
+        manager = self._native(chiaki_py).DiscoveryManager()
         try:
             manager.send_wakeup(disc.host_addr, regist_key, True)
         except Exception as exc:
@@ -258,13 +290,17 @@ class PsClient(RemotePlayClient):
 
     @staticmethod
     def _is_ready(disc) -> bool:
-        state = str(getattr(disc, "state", ""))
-        return "Ready" in state or "Running" in state
+        state = getattr(disc, "state", "")
+        name = getattr(state, "name", None)  # enum form (chiaki_lib)
+        if name:
+            return name in ("Ready", "Running")
+        return "Ready" in str(state) or "Running" in str(state)
 
     def connect(self) -> None:
         chiaki_py = self._lib()
+        lib = self._native(chiaki_py)
         reg = self._registration()
-        settings = chiaki_py.lib.Settings()
+        settings = lib.Settings()
         # D4 (BUILDLOG-M2R/M2F): the library governs this connection
         # with its REMOTE video profile — every session negotiated
         # the remote default (1280x720@60, bitrate 10000, verified
@@ -274,13 +310,13 @@ class PsClient(RemotePlayClient):
         # is identical whichever the library applies;
         # negotiated_profile() remains the truth about the answer.
         settings.set_resolution_local_ps5(
-            chiaki_py.lib.VideoResolutionPreset.Resolution1080p
+            lib.VideoResolutionPreset.Resolution1080p
         )
         settings.set_resolution_remote_ps5(
-            chiaki_py.lib.VideoResolutionPreset.Resolution1080p
+            lib.VideoResolutionPreset.Resolution1080p
         )
-        settings.set_fpslocal_ps5(chiaki_py.lib.VideoFPSPreset.FPS60)
-        settings.set_fpsremote_ps5(chiaki_py.lib.VideoFPSPreset.FPS60)
+        settings.set_fpslocal_ps5(lib.VideoFPSPreset.FPS60)
+        settings.set_fpsremote_ps5(lib.VideoFPSPreset.FPS60)
         session = chiaki_py.Session(reg, settings=settings)
         try:
             session.connect()
@@ -289,6 +325,7 @@ class PsClient(RemotePlayClient):
                 f"session connect failed ({type(exc).__name__}): {exc}"
             ) from exc
         self._session = session
+        self._active_axis_scale = self._axis_scale(chiaki_py)
         self._start_frame_pump()
 
     def disconnect(self) -> None:
@@ -428,7 +465,7 @@ class PsClient(RemotePlayClient):
             cp = self._session.cp_session
             if not cp.is_connected():
                 raise SessionDownError("session reports not connected")
-            apply_state(cp, state)
+            apply_state(cp, state, axis_scale=self._active_axis_scale)
         except ClientError as exc:
             self._emit_failed(state, why, exc)
             raise
