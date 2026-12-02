@@ -197,21 +197,35 @@ class PsClient(RemotePlayClient):
     def _key_str(value):
         """Normalize a stored key value to chiaki-py's string form.
 
-        chiaki-ng's plist stores ``rp_key`` as raw data (bytes, 16 of
-        them) — Qt writes QByteArray values as plist data. chiaki-py
-        0.3.3 accepted that for ``morning`` via a HexBytes field, but
+        chiaki-ng's plist stores both keys as raw data (bytes) — Qt
+        writes QByteArray values as plist data. chiaki-py 0.3.3
+        accepted that for ``morning`` via a HexBytes field, but
         0.3.4 validates ``morning``/``regist_key`` as plain ``str``
         and rejects bytes with a ValidationError (the live
-        RegistrationError of 2026-12-02). Hex is the library's own
-        string representation of these keys (0.3.3's serializer
-        emitted ``bytes.hex()``), so bytes — and the lib's list-of-
-        ints shape — normalize through hex. Strings (the plist's
-        ``rp_regist_key`` form) pass through unchanged, and None
+        RegistrationError of 2026-12-02).
+
+        The two keys store DIFFERENTLY, proven on the wire
+        2026-12-02: ``rp_regist_key``'s bytes are the ASCII text of
+        the key itself (a digit string) — hex-encoding them
+        double-encoded the key, and the console answered the
+        session init ``403 Forbidden`` with RP-Application-Reason
+        80108b26. ASCII-hex bytes therefore pass through as their
+        decoded text. ``rp_key`` (morning) is true binary (16 raw
+        bytes), which hex-encodes — hex is the library's own string
+        representation of it (0.3.3's serializer emitted
+        ``bytes.hex()``). Strings pass through unchanged, and None
         passes through so a missing value still fails as the same
         typed RegistrationError.
         """
         if isinstance(value, (bytes, bytearray)):
-            return bytes(value).hex()
+            raw = bytes(value)
+            try:
+                text = raw.decode("ascii")
+            except UnicodeDecodeError:
+                text = ""
+            if text and all(c in "0123456789abcdefABCDEF" for c in text):
+                return text
+            return raw.hex()
         if isinstance(value, (list, tuple)):
             return bytes(value).hex()
         return value

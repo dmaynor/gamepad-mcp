@@ -84,3 +84,18 @@ def test_registration_normalizes_bytes_regist_key(tmp_path, fake_chiaki_py):
     reg = PsClient(plist_path=path)._registration()
     assert reg.regist_key == "0123456789abcdef"
     assert reg.morning == "00" * 16
+
+
+def test_key_str_ascii_hex_bytes_pass_as_text():
+    from gamepad_mcp.client.ps import PsClient
+    # Wire proof 2026-12-02: rp_regist_key's plist bytes are the
+    # ASCII text of the key; hex-encoding them double-encoded it
+    # and the console answered sess/init 403 (reason 80108b26).
+    assert PsClient._key_str(b"0123456789abcdef") == "0123456789abcdef"
+    assert PsClient._key_str(b"3343463962") == "3343463962"
+
+
+def test_key_str_binary_bytes_hex_encode():
+    from gamepad_mcp.client.ps import PsClient
+    assert PsClient._key_str(bytes(range(16))) == bytes(range(16)).hex()
+    assert PsClient._key_str(b"\xff\x00\xfe") == "ff00fe"
