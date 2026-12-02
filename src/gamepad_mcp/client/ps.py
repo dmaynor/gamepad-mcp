@@ -161,6 +161,35 @@ class PsClient(RemotePlayClient):
     def _plist_get(self, pl: dict, key: str):
         return pl.get(f"registered_hosts.{self.host_index}." + key)
 
+    @staticmethod
+    def _key_str(value):
+        """Normalize a stored key value to chiaki-py's string form.
+
+        chiaki-ng's plist stores ``rp_key`` as raw data (bytes, 16 of
+        them) — Qt writes QByteArray values as plist data. chiaki-py
+        0.3.3 accepted that for ``morning`` via a HexBytes field, but
+        0.3.4 validates ``morning``/``regist_key`` as plain ``str``
+        and rejects bytes with a ValidationError (the live
+        RegistrationError of 2026-12-02). Hex is the library's own
+        string representation of these keys (0.3.3's serializer
+        emitted ``bytes.hex()``), so bytes — and the lib's list-of-
+        ints shape — normalize through hex. Strings (the plist's
+        ``rp_regist_key`` form) pass through unchanged, and None
+        passes through so a missing value still fails as the same
+        typed RegistrationError.
+        """
+        if isinstance(value, (bytes, bytearray)):
+            return bytes(value).hex()
+        if isinstance(value, (list, tuple)):
+            return bytes(value).hex()
+        return value
+
+    @staticmethod
+    def _pin_str(value):
+        if not value:
+            return ""
+        return value if isinstance(value, str) else str(value)
+
     def _registration(self):
         pl = self._plist()  # missing material is a RegistrationError first
         chiaki_py = self._lib()
@@ -170,14 +199,17 @@ class PsClient(RemotePlayClient):
             raise ConsoleUnreachableError(
                 f"{self.host_name} not answering discovery on the LAN"
             )
+        nickname = get("server_nickname")
+        if isinstance(nickname, (bytes, bytearray)):
+            nickname = bytes(nickname).decode("utf-8", "replace")
         try:
             return chiaki_py.HostRegistration(
                 host=disc.host_addr,
                 target=get("target"),
-                regist_key=get("rp_regist_key"),
-                nickname=get("server_nickname"),
-                morning=get("rp_key"),
-                initial_login_pin=get("console_pin") or "",
+                regist_key=self._key_str(get("rp_regist_key")),
+                nickname=nickname,
+                morning=self._key_str(get("rp_key")),
+                initial_login_pin=self._pin_str(get("console_pin")),
                 ps5=True,
             )
         except Exception as exc:
@@ -204,7 +236,7 @@ class PsClient(RemotePlayClient):
         if self._is_ready(disc):
             return
         pl = self._plist()
-        regist_key = self._plist_get(pl, "rp_regist_key")
+        regist_key = self._key_str(self._plist_get(pl, "rp_regist_key"))
         if not regist_key:
             raise RegistrationError("no stored regist key to wake with")
         manager = chiaki_py.lib.DiscoveryManager()
